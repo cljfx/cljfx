@@ -936,6 +936,27 @@ static initializer. If you need to do that in your application code, you should 
 JavaFX initialization, and instead make your build tool call 
 `(javafx.application.Platform/exit)` when it finished compiling. 
 
+#### Native executables with GraalVM
+
+Cljfx apps can be compiled with GraalVM `native-image` into a single executable for
+macOS, Linux and Windows that runs without Java installed. A few things differ from a
+regular AOT build:
+- Link JavaFX statically with [StaticFX](https://github.com/HebiRobotics/staticfx).
+  Its version must match your JavaFX version exactly.
+- Initialize only Clojure and a small launcher namespace at build time. The launcher
+  sets `cljfx.skip-javafx-initialization` to `true`, starts JavaFX with
+  `Application/launch` and loads your app with `requiring-resolve` once JavaFX is
+  running. In a native executable on macOS, `Platform/startup` fails.
+- Cljfx loads each `:fx/type` lazily with `requiring-resolve`, so AOT compile the
+  component namespaces your views use (like `cljfx.fx.button`), and don't choose an
+  `:fx/type` dynamically.
+- Register for reflection the `__init` classes of the compiled namespaces and the
+  classes they import, since Clojure looks them up by name at run time.
+
+[cljfx-native-image](https://github.com/tanrax/cljfx-native-image) is a minimal example
+with GitHub Actions workflows for the three systems, explained step by step in
+[this article](https://en.andros.dev/blog/c5795b91/native-desktop-apps-with-clojure-cljfx-and-graalvm-macos-linux-and-windows/).
+
 #### No local mutable state
 
 One thing that is easy to do in react/reagent, but actually complects
@@ -982,6 +1003,7 @@ Full project examples are in the [example-projects](example-projects) directory.
 Consult the example project's README.md for usage.
 
 - [Splash/loading screens and preloaders](example-projects/splash/README.md)
+- [Native executables with GraalVM](https://github.com/tanrax/cljfx-native-image) (external)
 
 ## More information
 
