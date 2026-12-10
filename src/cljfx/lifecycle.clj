@@ -349,7 +349,9 @@
                     (let [prop (prop/from props-config k)
                           new-component (advance (prop/lifecycle prop) component desc opts)]
                       (prop/replace! prop instance component new-component)
-                      (assoc acc k new-component)))))
+                      (if (identical? component new-component)
+                        acc
+                        (assoc acc k new-component))))))
               props
               props-desc)]
     (reduce-kv
