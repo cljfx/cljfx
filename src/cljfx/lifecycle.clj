@@ -947,15 +947,19 @@
                  (fn request-watcher-render [_ _ _ _]
                    (when-not (:deleted @state)
                      (request-render)))))
-    (let [value (when ref @ref)
-          child-desc (assoc desc key value)
+    (try
+      (let [value (when ref @ref)
+            child-desc (assoc desc key value)
 
-          new-child
-          (if child
-            (advance dynamic child child-desc opts)
-            (create dynamic child-desc opts))]
-      (swap! state assoc :component new-child)
-      (->WatcherComponent state (component/instance new-child)))))
+            new-child
+            (if child
+              (advance dynamic child child-desc opts)
+              (create dynamic child-desc opts))]
+        (swap! state assoc :component new-child)
+        (->WatcherComponent state (component/instance new-child)))
+      (catch Throwable error
+        (dispose-watcher state)
+        (throw error)))))
 
 (def ext-watcher
   (annotate

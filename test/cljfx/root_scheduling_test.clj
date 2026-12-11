@@ -196,6 +196,29 @@
           (is (= 1 (count @errors)))
           (finally @(renderer nil)))))))
 
+;; A throwing child must leave no watch registered on its ref.
+(deftest failed-watcher-creation-test
+  (let [ref (atom 0)
+        render-errors (atom [])
+        failure (ex-info "initial render failed" {})
+
+        desc
+        {:fx/type fx/ext-watcher
+         :ref ref
+         :desc {:fx/type (fn fail-during-mount [_] (throw failure))}}
+
+        result
+        @(fx/on-fx-thread
+           (try
+             (fx/create-component desc {:fx.opt/error-handler #(swap! render-errors conj %)})
+             (catch Exception error
+               error)))]
+    (is (identical? failure result))
+    (is (= {} (.getWatches ref)))
+    (swap! ref inc)
+    (flush-fx!)
+    (is (= [] @render-errors))))
+
 ;; A background update racing a render causes another pass.
 ;; Advancement must remain serialized.
 (deftest background-invalidation-during-render-test
