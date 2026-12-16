@@ -789,6 +789,19 @@ prefix in their names.
    TableView, TreeView and TreeTableView, see [examples/e27_selection_models.clj](examples/e27_selection_models.clj);
    - for extra WebView knobs, see [examples/e39_web_view_extensions.clj](examples/e39_web_view_extensions.clj).
 
+7. `fx/ext-set-opts`
+
+   Override lifecycle options for a subtree. For example, a dialog can handle
+   its own map events while the rest of the application keeps its usual handler.
+
+   ```clj
+   {:fx/type fx/ext-set-opts
+    :opts {:fx.opt/map-event-handler handle-dialog-event}
+    :desc {:fx/type :button
+           :text "Close"
+           :on-action {:event/type :close}}}
+   ```
+
 Examples of included extension lifecycles are available at
 [examples/e21_extension_lifecycles.clj](examples/e21_extension_lifecycles.clj).
 

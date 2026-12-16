@@ -126,12 +126,17 @@
     (doseq [[k v] (.-props component)]
       (lifecycle/delete (prop/lifecycle (prop/from props-config k)) v opts))))
 
+(defrecord CompositeLifecycle [ctor args props prop-order]
+  lifecycle/Lifecycle
+  (create [this desc opts]
+    (create-composite-component this desc opts))
+  (advance [this component desc opts]
+    (advance-composite-component this component desc opts))
+  (delete [this component opts]
+    (delete-composite-component this component opts)))
+
 (defn lifecycle [m]
-  (with-meta
-    m
-    {`lifecycle/create create-composite-component
-     `lifecycle/advance advance-composite-component
-     `lifecycle/delete delete-composite-component}))
+  (map->CompositeLifecycle m))
 
 (defn- capitalize [^String s]
   (if (< (count s) 2)

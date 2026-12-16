@@ -13,7 +13,7 @@
             [cljfx.prop :as prop]
             [cljfx.context :as context]
             [clojure.set :as set])
-  (:import [clojure.lang IHashEq IPersistentVector MapEntry Murmur3 RT Util]
+  (:import [clojure.lang AFn IFn IHashEq IPersistentVector MapEntry Murmur3 RT Util]
            [java.util HashMap IdentityHashMap Iterator]))
 
 (set! *warn-on-reflection* true)
@@ -71,12 +71,9 @@
 
 (def ^:dynamic *in-progress?* false)
 
-(def ^:dynamic *request-render* nil)
-
 (defn- create-root [lifecycle desc opts]
   (let [state
         (atom {:desc desc
-               :opts opts
                :revision 0
                :rendered-revision 0
                :queued false
@@ -101,8 +98,7 @@
                   (try
                     (when (not= revision rendered-revision)
                       (let [child
-                            (binding [*in-progress?* true
-                                      *request-render* request-render]
+                            (binding [*in-progress?* true]
                               (advance lifecycle component desc opts))]
                         (vreset! (:instance @state) (component/instance child))
                         (swap! state assoc :component child)))
@@ -118,14 +114,14 @@
                                                     (not= revision (:revision s))))))]
                         (when (:queued next-state)
                           (enqueue-render))))))))]
-      (swap! state assoc :request-render request-render)
-      (let [child
-            (binding [*in-progress?* true
-                      *request-render* request-render]
+      (let [opts (assoc opts :fx.opt/request-render request-render)
+
+            child
+            (binding [*in-progress?* true]
               (create lifecycle desc opts))
 
             instance (volatile! (component/instance child))]
-        (swap! state assoc :component child :instance instance)
+        (swap! state assoc :opts opts :component child :instance instance)
         (with-meta {:state state :instance instance}
           {`component/instance #(deref (:instance %))})))))
 
@@ -134,12 +130,14 @@
     (create [_ desc opts]
       (create-root lifecycle desc opts))
     (advance [_ {:keys [state] :as component} desc opts]
-      (let [{child :component :keys [revision request-render]} @state
+      (let [{child :component old-opts :opts :keys [revision]} @state
+            request-render (:fx.opt/request-render old-opts)
+            opts (assoc opts :fx.opt/request-render request-render)
+            opts (if (= opts old-opts) old-opts opts)
             old-instance (component/instance child)
 
             new-child
-            (binding [*in-progress?* true
-                      *request-render* request-render]
+            (binding [*in-progress?* true]
               (advance lifecycle child desc opts))
 
             new-instance (component/instance new-child)
@@ -153,9 +151,10 @@
                :instance (:instance new-component) :rendered-revision revision)
         new-component))
     (delete [_ {:keys [state]} opts]
-      (let [[old _] (swap-vals! state assoc :deleted true)]
-        (binding [*in-progress?* true
-                  *request-render* (:request-render old)]
+      (let [[old _] (swap-vals! state assoc :deleted true)
+            request-render (:fx.opt/request-render (:opts old))
+            opts (assoc opts :fx.opt/request-render request-render)]
+        (binding [*in-progress?* true]
           (delete lifecycle (:component old) opts))))))
 
 (def root (wrap-root dynamic))
@@ -163,29 +162,77 @@
 (defn- call-dynamic-fn [desc]
   ((:fx/type desc) (dissoc desc :fx/type)))
 
-(deftype DynamicFnComponent [child-desc desc child]
+;; Descendants keep this callback across advances, even when the immutable
+;; component snapshot changes. Only the rendering thread clears the flag.
+(definterface IRenderRequest
+  (^boolean isDirty [])
+  (^void beginRender [])
+  (^void dispose []))
+
+(deftype RenderRequest [^:volatile-mutable parent ^:volatile-mutable dirty]
+  IRenderRequest
+  (isDirty [_] (boolean dirty))
+  (beginRender [_] (set! dirty false))
+  (dispose [_] (set! parent nil))
+  IFn
+  (invoke [_]
+    ;; A pending pass will visit this subtree. Concurrent writers can race
+    ;; to notify the parent, but the root coalesces redundant requests.
+    (when-not dirty
+      (when-let [request-parent parent]
+        (set! dirty true)
+        (request-parent))))
+  (applyTo [this args] (AFn/applyToHelper this args))
+  (run [this] (.invoke this))
+  (call [this] (.invoke this)))
+
+(deftype DynamicFnComponent [child-desc desc child opts child-opts]
   component/Component
   (instance [_] (component/instance child)))
 
+(defn- opts-for-child [^DynamicFnComponent component opts request]
+  (if (identical? opts (.-opts component))
+    (.-child-opts component)
+    (assoc opts :fx.opt/request-render request)))
+
+;; A lifecycle that derives opts can preserve subtree skipping by reusing
+;; its child opts when its inputs are unchanged.
 (defn wrap-dynamic-fn [lifecycle]
   (reify Lifecycle
     (create [_ desc opts]
-      (let [child-desc (call-dynamic-fn desc)]
-        (->DynamicFnComponent child-desc desc (create lifecycle child-desc opts))))
+      (let [request (RenderRequest. (:fx.opt/request-render opts) false)
+            child-desc (call-dynamic-fn desc)
+            child-opts (assoc opts :fx.opt/request-render request)
+            child (create lifecycle child-desc child-opts)]
+        (->DynamicFnComponent child-desc desc child opts child-opts)))
     (advance [_ component desc opts]
       (let [^DynamicFnComponent component component
-            child (.-child component)]
-        (if (= desc (.-desc component))
-          (let [child-desc (.-child-desc component)
-                new-child (advance lifecycle child child-desc opts)]
-            (if (identical? child new-child)
-              component
-              (->DynamicFnComponent child-desc desc new-child)))
-          (let [child-desc (call-dynamic-fn desc)
-                new-child (advance lifecycle child child-desc opts)]
-            (->DynamicFnComponent child-desc desc new-child)))))
+            old-child-opts (.-child-opts component)
+            ^IRenderRequest request (:fx.opt/request-render old-child-opts)
+            same-desc (= desc (.-desc component))
+            same-inputs (and same-desc (identical? opts (.-opts component)))]
+        (if (and same-inputs (not (.isDirty request)))
+          component
+          (do
+            ;; A request during child advancement must survive this pass.
+            (.beginRender request)
+            (let [child-desc
+                  (if same-desc (.-child-desc component) (call-dynamic-fn desc))
+
+                  child (.-child component)
+                  child-opts (opts-for-child component opts request)
+                  new-child (advance lifecycle child child-desc child-opts)]
+              (if (and same-inputs (identical? child new-child))
+                component
+                (->DynamicFnComponent child-desc desc new-child opts child-opts)))))))
     (delete [_ component opts]
-      (delete lifecycle (.-child ^DynamicFnComponent component) opts))))
+      (let [^DynamicFnComponent component component
+            old-child-opts (.-child-opts component)
+            ^IRenderRequest request (:fx.opt/request-render old-child-opts)]
+        (.dispose request)
+        (delete lifecycle
+                (.-child component)
+                (opts-for-child component opts request))))))
 
 (def dynamic-fn->dynamic
   (wrap-dynamic-fn dynamic))
@@ -320,22 +367,21 @@
   (wrap-coerce event-handler coerce/list-change-listener))
 
 (defn wrap-factory [lifecycle]
-  (with-meta
-    [::factory lifecycle]
-    {`create (fn [_ desc opts]
-               (with-meta
-                 {:desc desc
-                  :opts opts
-                  :value (if (fn? desc)
-                           #(component/instance (create lifecycle (desc %) opts))
-                           desc)}
-                 {`component/instance :value}))
-     `advance (fn [this component desc opts]
-                (if (and (= desc (:desc component))
-                         (= opts (:opts component)))
-                  component
-                  (create this desc opts)))
-     `delete (fn [_ _ _])}))
+  (reify Lifecycle
+    (create [_ desc opts]
+      (with-meta
+        {:desc desc
+         :opts opts
+         :value (if (fn? desc)
+                  #(component/instance (create lifecycle (desc %) opts))
+                  desc)}
+        {`component/instance :value}))
+    (advance [this component desc opts]
+      (if (and (= desc (:desc component))
+               (= opts (:opts component)))
+        component
+        (create this desc opts)))
+    (delete [_ _ _])))
 
 (defn advance-prop-map [props props-desc props-config instance opts]
   (let [ret (reduce-kv
@@ -607,20 +653,19 @@
   (wrap-many dynamic))
 
 (defn wrap-log [lifecycle log-fn]
-  (with-meta
-    [::log lifecycle log-fn]
-    {`create (fn [_ desc opts]
-               (log-fn `create desc)
-               (let [child (create lifecycle desc opts)]
-                 (with-meta {:child child
-                             :desc desc}
-                            {`component/instance #(-> % :child component/instance)})))
-     `advance (fn [_ component desc opts]
-                (log-fn `advance (:desc component) desc)
-                (update component :child #(advance lifecycle % desc opts)))
-     `delete (fn [_ component opts]
-               (log-fn `delete (:desc component))
-               (delete lifecycle (:child component) opts))}))
+  (reify Lifecycle
+    (create [_ desc opts]
+      (log-fn `create desc)
+      (let [child (create lifecycle desc opts)]
+        (with-meta
+          {:child child :desc desc}
+          {`component/instance #(-> % :child component/instance)})))
+    (advance [_ component desc opts]
+      (log-fn `advance (:desc component) desc)
+      (update component :child #(advance lifecycle % desc opts)))
+    (delete [_ component opts]
+      (log-fn `delete (:desc component))
+      (delete lifecycle (:child component) opts))))
 
 (defn- props-on [props-config instance]
   (reify Lifecycle
@@ -684,25 +729,23 @@
             'cljfx.api/make-ext-with-props))
 
 (defn wrap-on-delete [lifecycle f]
-  (with-meta
-    [::on-delete lifecycle f]
-    {`create (fn [_ desc opts]
-               (create lifecycle desc opts))
-     `advance (fn [_ component desc opts]
-                (advance lifecycle component desc opts))
-     `delete (fn [_ component opts]
-               (delete lifecycle component opts)
-               (f (component/instance component)))}))
+  (reify Lifecycle
+    (create [_ desc opts]
+      (create lifecycle desc opts))
+    (advance [_ component desc opts]
+      (advance lifecycle component desc opts))
+    (delete [_ component opts]
+      (delete lifecycle component opts)
+      (f (component/instance component)))))
 
 (defn wrap-map-desc [lifecycle f & args]
-  (with-meta
-    [::map-desc lifecycle f]
-    {`create (fn [_ desc opts]
-               (create lifecycle (apply f desc args) opts))
-     `advance (fn [_ component desc opts]
-                (advance lifecycle component (apply f desc args) opts))
-     `delete (fn [_ component opts]
-               (delete lifecycle component opts))}))
+  (reify Lifecycle
+    (create [_ desc opts]
+      (create lifecycle (apply f desc args) opts))
+    (advance [_ component desc opts]
+      (advance lifecycle component (apply f desc args) opts))
+    (delete [_ component opts]
+      (delete lifecycle component opts))))
 
 (defn wrap-extra-props
   "Adds configured extra props to nonnil child instances."
@@ -726,20 +769,20 @@
                         (MapEntry/create child-desc (persistent! props-desc)))))))))
 
 (defn wrap-context-desc [lifecycle]
-  (with-meta
-    [::context-desc lifecycle]
-    {`create (fn [_ desc opts]
-               (with-meta
-                 {:context desc
-                  :child (create lifecycle desc (assoc opts :fx/context desc))}
-                 {`component/instance #(-> % :child component/instance)}))
-     `advance (fn [_ component desc opts]
-                (-> component
-                    (assoc :context desc)
-                    (update :child #(advance lifecycle % desc (assoc opts :fx/context desc)))))
-     `delete (fn [_ component opts]
-               (context/clear-cache! (:context component))
-               (delete lifecycle (:child component) opts))}))
+  (reify Lifecycle
+    (create [_ desc opts]
+      (with-meta
+        {:context desc
+         :child (create lifecycle desc (assoc opts :fx/context desc))}
+        {`component/instance #(-> % :child component/instance)}))
+    (advance [_ component desc opts]
+      (let [child-opts (assoc opts :fx/context desc)]
+        (-> component
+            (assoc :context desc)
+            (update :child #(advance lifecycle % desc child-opts)))))
+    (delete [_ component opts]
+      (context/clear-cache! (:context component))
+      (delete lifecycle (:child component) opts))))
 
 (defn- call-context-fn [context desc]
   ((:fx/type desc) (-> desc (dissoc :fx/type) (assoc :fx/context context))))
@@ -749,52 +792,51 @@
     (context/sub-ctx context call-context-fn desc)))
 
 (def context-fn->dynamic
-  (with-meta
-    [::context-fn->dynamic]
-    {`create (fn [_ desc opts]
-               (create dynamic (sub-context-fn desc opts) opts))
-     `advance (fn [_ component desc opts]
-                (advance dynamic component (sub-context-fn desc opts) opts))
-     `delete (fn [_ component opts]
-               (delete dynamic component opts))}))
+  (reify Lifecycle
+    (create [_ desc opts]
+      (create dynamic (sub-context-fn desc opts) opts))
+    (advance [_ component desc opts]
+      (advance dynamic component (sub-context-fn desc opts) opts))
+    (delete [_ component opts]
+      (delete dynamic component opts))))
 
 (defn wrap-on-instance-lifecycle [lifecycle]
-  (with-meta
-    [::on-instance-lifecycle lifecycle]
-    {`create (fn [_ {:keys [on-created on-deleted desc]} opts]
-               (let [child (create lifecycle desc opts)]
-                 (when on-created
-                   (on-created (component/instance child)))
-                 (with-meta
-                   {:on-deleted on-deleted
-                    :child child}
-                   {`component/instance #(-> % :child component/instance)})))
-     `advance (fn [_ component {:keys [on-advanced on-deleted desc]} opts]
-                (let [old-child (:child component)
-                      old-instance (component/instance old-child)
-                      new-child (advance lifecycle old-child desc opts)
-                      new-instance (component/instance new-child)]
-                  (when (and on-advanced (not= old-instance new-instance))
-                    (on-advanced old-instance new-instance))
-                  (assoc component :child new-child :on-deleted on-deleted)))
-     `delete (fn [_ {:keys [child on-deleted]} opts]
-               (delete lifecycle child opts)
-               (when on-deleted
-                 (on-deleted (component/instance child))))}))
+  (reify Lifecycle
+    (create [_ {:keys [on-created on-deleted desc]} opts]
+      (let [child (create lifecycle desc opts)]
+        (when on-created
+          (on-created (component/instance child)))
+        (with-meta
+          {:on-deleted on-deleted :child child}
+          {`component/instance #(-> % :child component/instance)})))
+    (advance [_ component {:keys [on-advanced on-deleted desc]} opts]
+      (let [old-child (:child component)
+            old-instance (component/instance old-child)
+            new-child (advance lifecycle old-child desc opts)
+            new-instance (component/instance new-child)]
+        (when (and on-advanced (not= old-instance new-instance))
+          (on-advanced old-instance new-instance))
+        (assoc component :child new-child :on-deleted on-deleted)))
+    (delete [_ {:keys [child on-deleted]} opts]
+      (delete lifecycle child opts)
+      (when on-deleted
+        (on-deleted (component/instance child))))))
 
 (def instance-factory
-  (with-meta
-    [::instance-factory]
-    {`create (fn [_ {:keys [create]} _]
-               (with-meta
-                 {:create create
-                  :instance (create)}
-                 {`component/instance :instance}))
-     `advance (fn [_ component {:keys [create]} _]
-                (if (identical? create (:create component))
-                  component
-                  (assoc component :create create :instance (create))))
-     `delete (fn [_ _ _])}))
+  (reify Lifecycle
+    (create [_ {:keys [create]} _]
+      (with-meta
+        {:create create :instance (create)}
+        {`component/instance :instance}))
+    (advance [_ component {:keys [create]} _]
+      (if (identical? create (:create component))
+        component
+        (assoc component :create create :instance (create))))
+    (delete [_ _ _])))
+
+(deftype LetRefsComponent [refs opts child-opts child]
+  component/Component
+  (instance [_] (component/instance child)))
 
 (defn wrap-let-refs [lifecycle]
   (reify Lifecycle
@@ -802,13 +844,15 @@
       (let [ref-components (reduce (fn [acc [k v]]
                                      (assoc acc k (create lifecycle v opts)))
                                    refs
-                                   refs)]
-        (with-meta
-          {:refs ref-components
-           :child (create lifecycle desc (update opts ::refs merge ref-components))}
-          {`component/instance #(-> % :child component/instance)})))
+                                   refs)
+
+            child-opts (update opts ::refs merge ref-components)
+            child (create lifecycle desc child-opts)]
+        (LetRefsComponent. ref-components opts child-opts child)))
     (advance [_ component {:keys [desc refs]} opts]
-      (let [old-refs (:refs component)
+      (let [^LetRefsComponent component component
+            old-child (.-child component)
+            old-refs (.-refs component)
             refs (reduce
                    (fn [acc k]
                      (let [old-e (find old-refs k)
@@ -827,14 +871,26 @@
                          (assoc acc k (create lifecycle (val new-e) opts)))))
                    old-refs
                    (set/union (set (keys old-refs))
-                              (set (keys refs))))]
-        (-> component
-            (assoc :refs refs)
-            (update :child #(advance lifecycle % desc (update opts ::refs merge refs))))))
-    (delete [_ {:keys [child refs]} opts]
-      (doseq [ref-component (vals refs)]
-        (delete lifecycle ref-component opts))
-      (delete lifecycle child opts))))
+                              (set (keys refs))))
+
+            same-scope
+            (and (identical? opts (.-opts component))
+                 (identical? refs old-refs))
+
+            child-opts
+            (if same-scope
+              (.-child-opts component)
+              (update opts ::refs merge refs))
+
+            child (advance lifecycle old-child desc child-opts)]
+        (if (and same-scope (identical? old-child child))
+          component
+          (LetRefsComponent. refs opts child-opts child))))
+    (delete [_ component opts]
+      (let [^LetRefsComponent component component]
+        (doseq [ref-component (vals (.-refs component))]
+          (delete lifecycle ref-component opts))
+        (delete lifecycle (.-child component) opts)))))
 
 (defn get-ref [desc->ref]
   (reify Lifecycle
@@ -844,17 +900,53 @@
       (get-in opts [::refs (desc->ref desc)]))
     (delete [_ _ _])))
 
+(deftype OptsComponent [overrides opts child-opts child]
+  component/Component
+  (instance [_] (component/instance child)))
+
+(defn- wrap-opts [lifecycle k derive-opts]
+  (reify Lifecycle
+    (create [_ desc opts]
+      (let [overrides (get desc k)
+            child-opts (derive-opts opts overrides)
+            child (create lifecycle (:desc desc) child-opts)]
+        (OptsComponent. overrides opts child-opts child)))
+    (advance [_ component desc opts]
+      (let [^OptsComponent component component
+            old-child (.-child component)
+            overrides (get desc k)
+
+            same-scope
+            (and (identical? opts (.-opts component))
+                 (= overrides (.-overrides component)))
+
+            child-opts
+            (if same-scope
+              (.-child-opts component)
+              (derive-opts opts overrides))
+
+            child (advance lifecycle old-child (:desc desc) child-opts)]
+        (if (and same-scope (identical? old-child child))
+          component
+          (OptsComponent. overrides opts child-opts child))))
+    (delete [_ component opts]
+      (let [^OptsComponent component component
+
+            child-opts
+            (if (identical? opts (.-opts component))
+              (.-child-opts component)
+              (derive-opts opts (.-overrides component)))]
+        (delete lifecycle (.-child component) child-opts)))))
+
+(def ext-set-opts
+  (-> (wrap-opts dynamic :opts merge)
+      (annotate 'cljfx.api/ext-set-opts)))
+
 (defn- merge-env [env m]
   (reduce-kv assoc env m))
 
 (defn wrap-set-env [lifecycle]
-  (reify Lifecycle
-    (create [_ {:keys [env desc]} opts]
-      (create lifecycle desc (update opts ::env merge-env env)))
-    (advance [_ component {:keys [env desc]} opts]
-      (advance lifecycle component desc (update opts ::env merge-env env)))
-    (delete [_ component opts]
-      (delete lifecycle component opts))))
+  (wrap-opts lifecycle :env #(update %1 ::env merge-env %2)))
 
 (defn- put-env [desc env keys]
   (if (map? keys)
@@ -940,7 +1032,7 @@
   (instance [_] instance))
 
 (defn- create-watcher [ref desc key opts child]
-  (let [request-render *request-render*
+  (let [request-render (:fx.opt/request-render opts)
         state (atom {:ref ref})]
     (when ref
       (add-watch ref state

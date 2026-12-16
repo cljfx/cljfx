@@ -3,7 +3,7 @@
             [clojure.tools.build.api :as b]))
 
 (def lib 'cljfx/cljfx)
-(def version (format "1.10.%s" (b/git-count-revs nil)))
+(def version (format "2.0.%s" (b/git-count-revs nil)))
 (def target-dir "target")
 (def pom-file (str target-dir "/pom.xml"))
 (def artifacts

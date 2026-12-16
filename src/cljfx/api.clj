@@ -19,6 +19,7 @@
     - [[ext-let-refs]] - manage component lifecycles decoupled from component tree
     - [[ext-get-ref]] - use offscreen component instance introduced by [[ext-let-refs]],
       possibly in multiple places
+    - [[ext-set-opts]] - override lifecycle options for a subtree
     - [[ext-set-env]] - put values into environment
     - [[ext-get-env]] - get values from environment
     - [[ext-many]] - manage a vector of components
@@ -208,6 +209,19 @@
   - `:ref` (required) - component identifier used as a key in [[ext-let-ref]]'s `:refs`
     map"
   (lifecycle/annotate (lifecycle/get-ref :ref) `ext-get-ref))
+
+(def ext-set-opts
+  "Overrides lifecycle options for a subtree.
+
+  Supported keys:
+  - `:opts` (required) - map of options to merge into the inherited options
+  - `:desc` (required) - component description that receives the merged options
+
+  Use this to override `:fx.opt/map-event-handler`, `:fx.opt/type->lifecycle`
+  or custom options. Removing an override restores the inherited value.
+
+  Asynchronous render failures use the root's `:fx.opt/error-handler`."
+  lifecycle/ext-set-opts)
 
 (def ext-set-env
   "Extension lifecycle that sets environment values for later access with [[ext-get-env]]

@@ -50,10 +50,11 @@
                                :props-config (:props composite)
                                :opts opts
                                :slots []})
-            on-item-changed-fn (bound-fn [index ov]
-                                 (vswap! *state set-key-and-advance-slot index :item (.getValue ^ObservableValue ov)))
-            on-empty-changed-fn (bound-fn [index ov]
-                                  (vswap! *state set-key-and-advance-slot index :empty (.getValue ^ObservableValue ov)))
+
+            on-cell-changed
+            (bound-fn [index k ^ObservableValue ov]
+              (vswap! *state set-key-and-advance-slot index k (.getValue ov)))
+
             cb (reify Callback
                  (call [_ _]
                    (let [state @*state
@@ -64,11 +65,11 @@
                              on-item-changed
                              (reify InvalidationListener
                                (invalidated [_ ov]
-                                 (on-item-changed-fn index ov)))
+                                 (on-cell-changed index :item ov)))
                              on-empty-changed
                              (reify InvalidationListener
                                (invalidated [_ ov]
-                                 (on-empty-changed-fn index ov)))]
+                                 (on-cell-changed index :empty ov)))]
                          (vswap! *state update :slots conj {:cell ret
                                                             :item (.getItem ret)
                                                             :empty (.isEmpty ret)
