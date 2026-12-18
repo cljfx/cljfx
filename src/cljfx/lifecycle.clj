@@ -1101,7 +1101,12 @@
     (reify Lifecycle
       (create [_ {:keys [initial-state desc] :as this-desc} opts]
         (let [a (atom initial-state)
-              swap-state (partial swap! a)]
+              swap-state (fn swap-state
+                           ([] @a)
+                           ([f] (swap! a f))
+                           ([f x] (swap! a f x))
+                           ([f x y] (swap! a f x y))
+                           ([f x y & args] (apply swap! a f x y args)))]
           (with-meta
             {:ref a
              :swap-state swap-state

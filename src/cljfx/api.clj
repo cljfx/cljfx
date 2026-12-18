@@ -307,12 +307,11 @@
     :key              optional key to use when passing the current local state to the
                       wrapped component, default `:state`
     :swap-key         optional key to use when passing the state updater function to the
-                      wrapped component, default `:swap-state`; the updater function is a
-                      retry-able vararg function that will update the local state when
-                      invoked (same semantics as `clojure.core/swap!`). This function is
-                      intended to be used in event handlers. It's safe to call from any
-                      thread as often as needed - re-rendering will happen on JavaFX UI
-                      thread with the latest value
+                      wrapped component, default `:swap-state`. Call `(swap-state)` to
+                      read the latest local state without requesting a render. Call
+                      `(swap-state f & args)` to update it with the same semantics as
+                      `clojure.core/swap!`. Both forms are safe to call from any thread.
+                      Updates request a render on the JavaFX UI thread.
     :reset            optional function that resets the state when initial state changes,
                       receives 2 args: current state and new initial state; should return
                       the reset state. By default, it returns its second argument"

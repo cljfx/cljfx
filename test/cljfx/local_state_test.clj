@@ -135,3 +135,25 @@
            (is (= expected (.getText instance))))
          (finally
            (fx/delete-component @component))))))
+
+;; Reading the latest state before a render must not request another render.
+(deftest read-local-state-test
+  (let [requests (atom 0)
+        opts {:fx.opt/type->lifecycle identity
+              :fx.opt/request-render #(swap! requests inc)}
+        desc {:initial-state 0
+              :desc {:fx/type lifecycle/scalar}}
+        component (lifecycle/create fx/ext-state desc opts)
+        {:keys [state swap-state]} (fx/instance component)]
+    (try
+      (is (= 0 (swap-state)))
+      (is (zero? @requests))
+      (is (= 1 (swap-state inc)))
+      (is (= 1 (swap-state)))
+      (is (= 0 state))
+      (is (= 1 @requests))
+      (is (= 7 (swap-state + 1 2 3)))
+      (is (= 7 (swap-state)))
+      (is (= 2 @requests))
+      (finally
+        (lifecycle/delete fx/ext-state component opts)))))
